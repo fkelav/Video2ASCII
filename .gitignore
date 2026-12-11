@@ -1,0 +1,3 @@
+/target/
+/.playwright-mcp/
+/tests/test-vids/

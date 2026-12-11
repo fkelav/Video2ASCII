@@ -1,0 +1,15 @@
+[package]
+name = "vid2ascii"
+version = "0.1.0"
+edition = "2021"
+description = "Convert video frames into ASCII art"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
+fontdue = "0.9"
+indicatif = "0.18"
+rayon = "1"
+serde_json = "1"
+tempfile = "3"
