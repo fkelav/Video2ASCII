@@ -22,32 +22,59 @@ impl CropRect {
     }
 }
 
-/// Sample the clip with cropdetect and use the most common rectangle. The result
-/// is fixed before rendering, so crop never flickers.
-pub fn detect_consensus_crop(input: &Path) -> Result<Option<CropRect>> {
-    let output = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "info", "-i"])
-        .arg(input)
-        .args([
-            "-vf",
-            "fps=4,cropdetect=limit=24:round=2:reset=1:skip=0",
-            "-an",
-            "-sn",
-            "-dn",
-            "-f",
-            "null",
-            "-",
-        ])
-        .output()
-        .map_err(|error| anyhow!(error).context("could not start FFmpeg crop detection"))?;
-    if !output.status.success() {
-        bail!(
-            "FFmpeg crop detection failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+/// Sample a bounded set of timestamp windows. Seeking separately keeps the
+/// amount of decoded material independent of clip length.
+pub fn detect_consensus_crop_bounded(
+    input: &Path,
+    duration_seconds: Option<f64>,
+) -> Result<Option<CropRect>> {
+    const SAMPLE_COUNT: usize = 9;
+    const MAX_WINDOW_SECONDS: f64 = 1.0;
+    let duration = duration_seconds.filter(|duration| duration.is_finite() && *duration > 0.0);
+    let (timestamps, window) = if let Some(duration) = duration {
+        let last = (duration - 0.001).max(0.0);
+        let timestamps = (0..SAMPLE_COUNT)
+            .map(|index| last * index as f64 / (SAMPLE_COUNT - 1) as f64)
+            .collect::<Vec<_>>();
+        let window = (duration / SAMPLE_COUNT as f64)
+            .max(0.1)
+            .min(MAX_WINDOW_SECONDS);
+        (timestamps, window)
+    } else {
+        (vec![0.0], MAX_WINDOW_SECONDS)
+    };
+    let mut logs = String::new();
+    let mut successful_samples = 0usize;
+    for timestamp in timestamps {
+        let timestamp = format!("{timestamp:.3}");
+        let window = format!("{window:.3}");
+        let output = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "info", "-ss", &timestamp, "-i"])
+            .arg(input)
+            .args([
+                "-t",
+                &window,
+                "-vf",
+                "fps=4,cropdetect=limit=24:round=2:reset=1:skip=0",
+                "-an",
+                "-sn",
+                "-dn",
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .map_err(|error| anyhow!(error).context("could not start FFmpeg crop detection"))?;
+        if output.status.success() {
+            successful_samples += 1;
+            logs.push_str(&String::from_utf8_lossy(&output.stderr));
+            logs.push('\n');
+        }
     }
-    let log = String::from_utf8_lossy(&output.stderr);
-    Ok(consensus_crop(&log))
+    if successful_samples == 0 {
+        bail!("FFmpeg crop detection could not read any sampled timestamp windows");
+    }
+    Ok(consensus_crop(&logs))
 }
 
 fn consensus_crop(log: &str) -> Option<CropRect> {
@@ -157,12 +184,19 @@ impl Geometry {
         .with_columns(columns)
     }
 
-    pub fn with_columns(mut self, columns: u16) -> Result<Self> {
+    pub fn with_columns(self, columns: u16) -> Result<Self> {
+        self.with_columns_and_cell_aspect(columns, 0.5)
+    }
+
+    pub fn with_columns_and_cell_aspect(mut self, columns: u16, cell_aspect: f64) -> Result<Self> {
         if columns == 0 {
             bail!("invalid source display geometry");
         }
+        if !cell_aspect.is_finite() || !(0.1..=4.0).contains(&cell_aspect) {
+            bail!("export cell aspect must be between 0.1 and 4");
+        }
         self.columns = columns;
-        self.rows = (f64::from(columns) * 0.5 / self.display_aspect)
+        self.rows = (f64::from(columns) * cell_aspect / self.display_aspect)
             .round()
             .clamp(1.0, f64::from(u16::MAX)) as u16;
         let cells = usize::from(columns) * usize::from(self.rows);

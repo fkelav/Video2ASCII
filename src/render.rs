@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 use anyhow::{bail, Result};
 use rayon::prelude::*;
@@ -16,6 +17,7 @@ pub enum Dither {
     #[default]
     None,
     Bayer,
+    BlueNoise,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -23,6 +25,34 @@ pub enum GlyphMode {
     #[default]
     Ascii,
     Braille,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum BrailleThreshold {
+    #[default]
+    Fixed,
+    Adaptive,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum GlyphSearch {
+    #[default]
+    Exhaustive,
+    Adaptive,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum GlyphFit {
+    Reference,
+    #[default]
+    Optimized,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum RasterPaint {
+    Reference,
+    #[default]
+    Optimized,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -49,12 +79,133 @@ pub enum ColorFit {
     TwoColor,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum ColorReconstruction {
+    #[default]
+    Legacy,
+    Perceptual,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum ColorStyle {
+    #[default]
+    Natural,
+    Vivid,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ToneCell {
     pub glyph: u8,
     pub foreground: [u8; 3],
     pub background: Option<[u8; 3]>,
     pub braille: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorTransfer {
+    Srgb,
+    #[default]
+    Bt709,
+    Smpte170m,
+    Gamma22,
+    Gamma28,
+    Linear,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorPrimaries {
+    #[default]
+    Bt709,
+    Smpte170m,
+    Bt2020,
+}
+
+/// Apply color grading in linear light. Neutral settings return before touching
+/// any bytes so existing output remains byte-identical by default.
+pub fn grade_tones_with_metadata(
+    tones: &mut [ToneCell],
+    exposure_ev: f32,
+    saturation: f32,
+    gamma: f32,
+    transfer: ColorTransfer,
+    primaries: ColorPrimaries,
+) {
+    if exposure_ev == 0.0 && saturation == 1.0 && gamma == 1.0 {
+        return;
+    }
+    let exposure = 2.0f32.powf(exposure_ev);
+    for tone in tones {
+        tone.foreground = grade_color(
+            tone.foreground,
+            exposure,
+            saturation,
+            gamma,
+            transfer,
+            primaries,
+        );
+        tone.background = tone
+            .background
+            .map(|color| grade_color(color, exposure, saturation, gamma, transfer, primaries));
+    }
+}
+
+fn grade_color(
+    color: [u8; 3],
+    exposure: f32,
+    saturation: f32,
+    gamma: f32,
+    transfer: ColorTransfer,
+    primaries: ColorPrimaries,
+) -> [u8; 3] {
+    let linear = color.map(|value| transfer_to_linear(value, transfer));
+    let luma = match primaries {
+        ColorPrimaries::Smpte170m => 0.299 * linear[0] + 0.587 * linear[1] + 0.114 * linear[2],
+        ColorPrimaries::Bt2020 => 0.2627 * linear[0] + 0.6780 * linear[1] + 0.0593 * linear[2],
+        ColorPrimaries::Bt709 => 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2],
+    };
+    let graded = linear.map(|channel| {
+        ((luma + (channel - luma) * saturation) * exposure)
+            .clamp(0.0, 1.0)
+            .powf(1.0 / gamma)
+    });
+    graded.map(|value| linear_to_transfer(value, transfer))
+}
+
+fn transfer_to_linear(value: u8, transfer: ColorTransfer) -> f32 {
+    let value = f32::from(value) / 255.0;
+    match transfer {
+        ColorTransfer::Srgb => srgb_unit_to_linear(value),
+        ColorTransfer::Bt709 | ColorTransfer::Smpte170m => {
+            if value < 0.081 {
+                value / 4.5
+            } else {
+                ((value + 0.099) / 1.099).powf(1.0 / 0.45)
+            }
+        }
+        ColorTransfer::Gamma22 => value.powf(2.2),
+        ColorTransfer::Gamma28 => value.powf(2.8),
+        ColorTransfer::Linear => value,
+    }
+}
+
+fn linear_to_transfer(value: f32, transfer: ColorTransfer) -> u8 {
+    if transfer == ColorTransfer::Srgb {
+        return linear_to_srgb(value);
+    }
+    let encoded = match transfer {
+        ColorTransfer::Srgb => unreachable!(),
+        ColorTransfer::Bt709 | ColorTransfer::Smpte170m => {
+            if value < 0.018 {
+                4.5 * value
+            } else {
+                1.099 * value.powf(0.45) - 0.099
+            }
+        }
+        ColorTransfer::Gamma22 => value.powf(1.0 / 2.2),
+        ColorTransfer::Gamma28 => value.powf(1.0 / 2.8),
+        ColorTransfer::Linear => value,
+    };
+    (encoded.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 impl ToneCell {
@@ -101,11 +252,13 @@ pub fn append_terminal_tones(
     output: &mut Vec<u8>,
 ) {
     output.clear();
-    output.extend_from_slice(b"\x1b[H");
+    output.extend_from_slice(b"\x1b[1;1H");
     let mut last: Option<([u8; 3], Option<[u8; 3]>)> = None;
     for row in 0..usize::from(height) {
         if row > 0 {
-            output.push(b'\n');
+            output.extend_from_slice(b"\x1b[");
+            push_decimal(output, row as u32 + 1);
+            output.extend_from_slice(b";1H");
         }
         for column in 0..usize::from(width) {
             let cell = tones[row * usize::from(width) + column];
@@ -143,6 +296,134 @@ pub fn append_terminal_tones(
         output.extend_from_slice(b"\x1b[0m");
         last = None;
     }
+}
+
+/// Serialize only changed cell runs when that costs fewer bytes than a full frame.
+/// `previous` must be the last frame successfully written to the terminal.
+pub fn append_terminal_diff_tones(
+    previous: &[ToneCell],
+    current: &[ToneCell],
+    width: u16,
+    height: u16,
+    color: bool,
+    output: &mut Vec<u8>,
+    full_output: &mut Vec<u8>,
+) -> bool {
+    full_output.clear();
+    if previous.len() != current.len() || previous.len() != usize::from(width) * usize::from(height)
+    {
+        append_terminal_tones(current, width, height, color, full_output);
+        output.clear();
+        output.extend_from_slice(full_output);
+        return false;
+    }
+    output.clear();
+    let full_lower_bound = full_frame_lower_bound(current, height);
+    let mut dense = false;
+    for row in 0..usize::from(height) {
+        let start = row * usize::from(width);
+        let mut column = 0;
+        while column < usize::from(width) {
+            if previous[start + column] == current[start + column] {
+                column += 1;
+                continue;
+            }
+            let run_start = column;
+            while column < usize::from(width) && previous[start + column] != current[start + column]
+            {
+                column += 1;
+            }
+            output.extend_from_slice(b"\x1b[");
+            push_decimal(output, (row + 1) as u32);
+            output.push(b';');
+            push_decimal(output, (run_start + 1) as u32);
+            output.push(b'H');
+            let mut last: Option<([u8; 3], Option<[u8; 3]>)> = None;
+            for cell in &current[start + run_start..start + column] {
+                append_styled_cell(*cell, color, &mut last, output);
+            }
+            output.extend_from_slice(b"\x1b[0m");
+            if output.len() > full_lower_bound {
+                dense = true;
+                break;
+            }
+        }
+        if dense {
+            break;
+        }
+    }
+    if dense {
+        append_terminal_tones(current, width, height, color, full_output);
+        output.clear();
+        output.extend_from_slice(full_output);
+        false
+    } else {
+        true
+    }
+}
+
+fn full_frame_lower_bound(tones: &[ToneCell], height: u16) -> usize {
+    let row_controls = (1..usize::from(height))
+        .map(|row| 2 + decimal_len((row + 1) as u32) + 3)
+        .sum::<usize>();
+    6usize
+        .saturating_add(row_controls)
+        .saturating_add(usize::from(height).saturating_mul(4))
+        .saturating_add(
+            tones
+                .iter()
+                .map(|tone| tone.glyph_text().len_utf8())
+                .sum::<usize>(),
+        )
+}
+
+fn decimal_len(value: u32) -> usize {
+    if value >= 100 {
+        3
+    } else if value >= 10 {
+        2
+    } else {
+        1
+    }
+}
+
+fn append_styled_cell(
+    cell: ToneCell,
+    color: bool,
+    last: &mut Option<([u8; 3], Option<[u8; 3]>)>,
+    output: &mut Vec<u8>,
+) {
+    let blank = if cell.braille {
+        cell.glyph == 0
+    } else {
+        cell.glyph == b' '
+    };
+    let needs_style = color && (!blank || cell.background.is_some());
+    if needs_style {
+        let next = (cell.foreground, cell.background);
+        if *last != Some(next) {
+            if last.is_some() {
+                output.extend_from_slice(b"\x1b[0m");
+            }
+            append_ansi_color(output, b"38;2;", cell.foreground);
+            if let Some(background) = cell.background {
+                output.extend_from_slice(b";48;2;");
+                for (index, value) in background.into_iter().enumerate() {
+                    if index > 0 {
+                        output.push(b';');
+                    }
+                    push_decimal(output, u32::from(value));
+                }
+            }
+            output.push(b'm');
+            *last = Some(next);
+        }
+    } else if last.is_some_and(|(_, background)| background.is_some()) {
+        output.extend_from_slice(b"\x1b[0m");
+        *last = None;
+    }
+    let mut utf8 = [0; 4];
+    output.extend_from_slice(cell.glyph_text().encode_utf8(&mut utf8).as_bytes());
 }
 
 fn append_ansi_color(output: &mut Vec<u8>, prefix: &[u8], color: [u8; 3]) {
@@ -333,6 +614,101 @@ pub fn weighted_luma(pixel: &[u8]) -> u8 {
         .round() as u8
 }
 
+/// Average straight-alpha sRGB samples in linear light. Transparent samples
+/// contribute neither color nor coverage; the returned RGB is unpremultiplied.
+pub fn average_linear_rgb(samples: &[[u8; 4]], alpha: bool) -> [u8; 4] {
+    if samples.is_empty() {
+        return [0; 4];
+    }
+    let mut alpha_sum = 0.0f32;
+    let mut color_sum = [0.0f32; 3];
+    for sample in samples {
+        let opacity = if alpha {
+            f32::from(sample[3]) / 255.0
+        } else {
+            1.0
+        };
+        alpha_sum += opacity;
+        for channel in 0..3 {
+            color_sum[channel] += srgb_to_linear(sample[channel]) * opacity;
+        }
+    }
+    let mut result = [0u8; 4];
+    if alpha_sum > f32::EPSILON {
+        for channel in 0..3 {
+            result[channel] = linear_to_srgb(color_sum[channel] / alpha_sum);
+        }
+    }
+    result[3] = if alpha {
+        (alpha_sum / samples.len() as f32 * 255.0).round() as u8
+    } else {
+        255
+    };
+    result
+}
+
+/// Brighten a fitted glyph color according to measured ink coverage while
+/// keeping its hue and avoiding channel clipping. Black remains black.
+pub fn vivid_foreground(color: [u8; 3], ink_coverage: f32) -> [u8; 3] {
+    let linear = color.map(srgb_to_linear);
+    let peak = linear.into_iter().fold(0.0f32, f32::max);
+    if peak <= f32::EPSILON {
+        return [0; 3];
+    }
+    let coverage = ink_coverage.clamp(0.0, 1.0);
+    let nominal_gain = 1.0 + 0.65 * (1.0 - coverage);
+    let gain = nominal_gain.min(1.0 / peak);
+    let bright = linear.map(|channel| channel * gain);
+    let luma = 0.2126 * bright[0] + 0.7152 * bright[1] + 0.0722 * bright[2];
+    let saturated = bright.map(|channel| luma + (channel - luma) * 1.04);
+    let saturation_peak = saturated.into_iter().fold(0.0f32, f32::max);
+    let gamut_scale = if saturation_peak > 1.0 {
+        1.0 / saturation_peak
+    } else {
+        1.0
+    };
+    saturated.map(|channel| linear_to_srgb(channel * gamut_scale))
+}
+
+fn srgb_to_linear(value: u8) -> f32 {
+    static TABLE: OnceLock<[f32; 256]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|index| {
+            let value = index as f32 / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    })[usize::from(value)]
+}
+
+fn srgb_unit_to_linear(value: f32) -> f32 {
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(value: f32) -> u8 {
+    const LUT_SIZE: usize = 4096;
+    static TABLE: OnceLock<[u8; LUT_SIZE]> = OnceLock::new();
+    let index = (value.clamp(0.0, 1.0) * (LUT_SIZE - 1) as f32).round() as usize;
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|index| {
+            let value = index as f32 / (LUT_SIZE - 1) as f32;
+            let encoded = if value <= 0.0031308 {
+                value * 12.92
+            } else {
+                1.055 * value.powf(1.0 / 2.4) - 0.055
+            };
+            (encoded * 255.0).round() as u8
+        })
+    })[index]
+}
+
 fn map_cell(pixel: &[u8], brightness: u8, mapping: CellMapping<'_>) -> u8 {
     if mapping.alpha && pixel[3] == 0 {
         return b' ';
@@ -432,8 +808,8 @@ fn push_decimal(output: &mut Vec<u8>, value: u32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        append_terminal_frame, resolve_charset, weighted_luma, FrameRenderer,
-        PARALLEL_PIXEL_THRESHOLD,
+        append_terminal_diff_tones, append_terminal_frame, append_terminal_tones, resolve_charset,
+        weighted_luma, FrameRenderer, ToneCell, PARALLEL_PIXEL_THRESHOLD,
     };
 
     #[test]
@@ -484,6 +860,32 @@ mod tests {
         assert_eq!(weighted_luma(&[0, 255, 0]), 150);
         assert_eq!(weighted_luma(&[0, 0, 255]), 29);
         assert_eq!(weighted_luma(&[255, 255, 255]), 255);
+    }
+
+    #[test]
+    fn reduced_grid_colors_average_in_linear_light_and_weight_alpha() {
+        assert_eq!(
+            super::average_linear_rgb(&[[0, 0, 0, 255], [255, 255, 255, 255]], false),
+            [188, 188, 188, 255]
+        );
+        assert_eq!(
+            super::average_linear_rgb(&[[255, 0, 0, 255], [0, 0, 255, 0]], true),
+            [255, 0, 0, 128]
+        );
+        assert_eq!(
+            super::average_linear_rgb(&[[200, 80, 30, 0], [20, 240, 90, 0]], true),
+            [0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn vivid_profile_brightens_ink_without_changing_black_or_clipping() {
+        let natural = [90, 30, 10];
+        let vivid = super::vivid_foreground(natural, 0.25);
+        assert!(vivid[0] > natural[0]);
+        assert!(super::weighted_luma(&vivid) > super::weighted_luma(&natural));
+        assert_eq!(super::vivid_foreground([0, 0, 0], 0.1), [0, 0, 0]);
+        assert!(super::vivid_foreground([255, 100, 25], 0.2)[0] >= 254);
     }
 
     #[test]
@@ -591,6 +993,110 @@ mod tests {
         assert!(output
             .windows(b"\x1b[0m \x1b[38;2;1;2;3m@".len())
             .any(|window| window == b"\x1b[0m \x1b[38;2;1;2;3m@"));
+    }
+
+    #[test]
+    fn full_tone_frame_addresses_rows_without_raw_mode_line_feed() {
+        let tones = [ToneCell {
+            glyph: b'a',
+            foreground: [1, 2, 3],
+            background: None,
+            braille: false,
+        }; 8];
+        for width in [5, 8] {
+            let mut output = Vec::new();
+            append_terminal_tones(&tones[..width], width as u16, 1, false, &mut output);
+            assert!(output.starts_with(b"\x1b[1;1H"));
+            assert!(!output.contains(&b'\n'));
+            assert_eq!(output.iter().filter(|&&byte| byte == b'a').count(), width);
+        }
+        let mut two_rows = Vec::new();
+        append_terminal_tones(&tones, 4, 2, false, &mut two_rows);
+        assert!(two_rows.windows(6).any(|window| window == b"\x1b[2;1H"));
+        assert!(!two_rows.contains(&b'\n'));
+    }
+
+    #[test]
+    fn dirty_tone_update_uses_byte_cost_and_repaints_stale_backgrounds() {
+        let old = [ToneCell {
+            glyph: b' ',
+            foreground: [8, 9, 10],
+            background: Some([8, 9, 10]),
+            braille: false,
+        }; 20];
+        let mut new = old;
+        new[11] = ToneCell {
+            glyph: b'X',
+            foreground: [200, 30, 40],
+            background: None,
+            braille: false,
+        };
+        let mut output = Vec::new();
+        let mut full_scratch = Vec::new();
+        assert!(append_terminal_diff_tones(
+            &old,
+            &new,
+            10,
+            2,
+            true,
+            &mut output,
+            &mut full_scratch,
+        ));
+        assert!(output.starts_with(b"\x1b[2;2H"));
+        assert!(output.windows(4).any(|window| window == b"\x1b[0m"));
+        assert!(output.ends_with(b"\x1b[0m"));
+        let mut full = Vec::new();
+        append_terminal_tones(&new, 10, 2, true, &mut full);
+        assert!(
+            output.len() * 2 < full.len(),
+            "dirty update {} B vs full {} B",
+            output.len(),
+            full.len()
+        );
+
+        let mut identical = Vec::new();
+        assert!(append_terminal_diff_tones(
+            &new,
+            &new,
+            10,
+            2,
+            true,
+            &mut identical,
+            &mut full_scratch,
+        ));
+        assert!(identical.is_empty());
+
+        let mut previous = Vec::new();
+        assert!(!append_terminal_diff_tones(
+            &[],
+            &new,
+            10,
+            2,
+            true,
+            &mut previous,
+            &mut full_scratch,
+        ));
+        assert_eq!(previous, full);
+
+        let changed = [ToneCell {
+            glyph: b'Z',
+            foreground: [1, 2, 3],
+            background: None,
+            braille: false,
+        }; 20];
+        let mut fallback = Vec::new();
+        assert!(!append_terminal_diff_tones(
+            &old,
+            &changed,
+            10,
+            2,
+            true,
+            &mut fallback,
+            &mut full_scratch,
+        ));
+        let mut expected = Vec::new();
+        append_terminal_tones(&changed, 10, 2, true, &mut expected);
+        assert_eq!(fallback, expected);
     }
 
     #[test]

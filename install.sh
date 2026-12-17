@@ -114,4 +114,9 @@ if ((use_stable_rustup)); then
 else
   cargo install --locked --path "$SCRIPT_DIR"
 fi
-printf '\nInstalled vid2ascii. Ensure Cargo’s install bin directory is on PATH (usually %s/bin).\n' "${CARGO_INSTALL_ROOT:-$CARGO_HOME}"
+install_root="${CARGO_INSTALL_ROOT:-$CARGO_HOME}"
+printf '\nInstalled vid2ascii. Try: vid2ascii --help\n'
+printf 'Convert a video: vid2ascii path/to/video.mp4 --output result.html\n'
+printf 'Rebuild from this checkout: vid2ascii build\n'
+printf 'If the command is not found, run it directly: "%s/bin/vid2ascii" --help\n' "$install_root"
+printf 'If you are outside this checkout, run `vid2ascii build` from the repository directory.\n'

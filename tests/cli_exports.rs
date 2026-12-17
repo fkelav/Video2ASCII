@@ -102,6 +102,60 @@ fn run_cli(input: &Path, output: &Path, charset: Option<&str>) -> Output {
     run_required(&cli, &mut command)
 }
 
+fn decode_base64(encoded: &str) -> Vec<u8> {
+    let value = |byte: u8| -> u8 {
+        match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => panic!("invalid base64 payload"),
+        }
+    };
+    let mut decoded = Vec::with_capacity(encoded.len() / 4 * 3);
+    for block in encoded.trim().as_bytes().chunks(4) {
+        assert_eq!(block.len(), 4, "base64 payload must use complete quartets");
+        let a = value(block[0]);
+        let b = value(block[1]);
+        let c = if block[2] == b'=' { 0 } else { value(block[2]) };
+        let d = if block[3] == b'=' { 0 } else { value(block[3]) };
+        decoded.push((a << 2) | (b >> 4));
+        if block[2] != b'=' {
+            decoded.push((b << 4) | (c >> 2));
+        }
+        if block[3] != b'=' {
+            decoded.push((c << 6) | d);
+        }
+    }
+    decoded
+}
+
+fn html_chunks(html: &str) -> (Value, Vec<Vec<u8>>) {
+    let config = html
+        .split_once("id=\"player-config\">")
+        .and_then(|(_, data)| data.split_once("</script>"))
+        .map(|(data, _)| serde_json::from_str(data).expect("HTML player config should parse"))
+        .expect("HTML should include playback config");
+    let payloads = html
+        .split("class=\"frame-chunk\">")
+        .skip(1)
+        .map(|chunk| {
+            let encoded = chunk
+                .split_once("</script>")
+                .map(|(data, _)| data)
+                .expect("each frame chunk should close");
+            decode_base64(encoded)
+        })
+        .collect();
+    (config, payloads)
+}
+
+fn html_payloads(html: &str) -> (Value, Vec<u8>) {
+    let (config, chunks) = html_chunks(html);
+    (config, chunks.into_iter().flatten().collect())
+}
+
 #[test]
 fn cli_exports_deterministic_video_to_html_mp4_and_animated_gif() {
     // Fail clearly if either FFmpeg tool is absent; these are required test dependencies on every CI OS.
@@ -151,31 +205,112 @@ fn cli_exports_deterministic_video_to_html_mp4_and_animated_gif() {
     run_cli(&input, &html, Some("<&>"));
     let html_text = fs::read_to_string(&html).expect("HTML export should be readable");
     assert!(html_text.contains("<!doctype html>"));
-    assert!(html_text.contains("id=\"frame-data\""));
+    assert!(html_text.contains("<canvas id=\"frame\""));
+    assert!(html_text.contains("id=\"seek\""));
+    assert!(html_text.contains("id=\"step-back\""));
+    assert!(html_text.contains("id=\"step-forward\""));
     assert!(html_text.contains("requestAnimationFrame"));
-    assert!(html_text.contains(r"\u003c"));
-    assert!(html_text.contains(r"\u0026"));
-    assert!(html_text.contains("\"backgrounds\":"));
-    assert!(html_text.matches("{\"chars\":").count() >= 4);
-    let frame_data = html_text
-        .split_once("id=\"frame-data\">")
-        .and_then(|(_, data)| data.split_once("</script>"))
-        .map(|(data, _)| data)
-        .expect("HTML should embed frame JSON");
-    let frames: Vec<Value> = serde_json::from_str(frame_data).expect("frame JSON should parse");
-    let first_frame = &frames[0];
-    let chars = first_frame["chars"].as_str().unwrap();
-    assert!(chars.chars().collect::<HashSet<_>>().len() > 1);
-    let backgrounds = first_frame["backgrounds"].as_str().unwrap();
-    let backgrounds = backgrounds.as_bytes();
-    assert_eq!(backgrounds.len() % 6, 0);
-    assert!(backgrounds.chunks(6).all(|color| color == b"000000"));
-    let colors = first_frame["colors"].as_str().unwrap();
-    let colors = colors.as_bytes();
-    assert_eq!(colors.len() % 6, 0);
-    assert!(colors
-        .chunks(6)
-        .any(|color| color[0..2] != color[2..4] || color[2..4] != color[4..6]));
+    assert!(!html_text.contains("https://") && !html_text.contains("http://"));
+    assert!(!html_text.contains("createElement(\"span\")"));
+    assert!(!html_text.contains("{\"chars\":"));
+    assert!(
+        !html_text.contains("<&>"),
+        "custom glyphs stay out of HTML markup"
+    );
+    let (config, payload) = html_payloads(&html_text);
+    let frames = config["frames"].as_u64().unwrap() as usize;
+    let cells = config["cells"].as_u64().unwrap() as usize;
+    let frame_bytes = cells * 7 + cells.div_ceil(8);
+    assert!(frames >= 4);
+    assert_eq!(payload.len(), frames * frame_bytes);
+    let vivid_html = temp.path().join("vivid.html");
+    let vivid_cli = env!("CARGO_BIN_EXE_vid2ascii");
+    run_required(
+        vivid_cli,
+        Command::new(vivid_cli)
+            .arg(&input)
+            .args([
+                "--width",
+                "32",
+                "--fps",
+                "4",
+                "--color-style",
+                "vivid",
+                "--output",
+            ])
+            .arg(&vivid_html),
+    );
+    let (_, vivid_payload) = html_payloads(&fs::read_to_string(vivid_html).unwrap());
+    assert_eq!(vivid_payload.len(), payload.len());
+    assert!(payload
+        .chunks_exact(frame_bytes)
+        .zip(vivid_payload.chunks_exact(frame_bytes))
+        .any(|(natural, vivid)| natural[..cells * 7] != vivid[..cells * 7]));
+    let glyphs = &payload[..cells];
+    assert!(glyphs.iter().any(|glyph| b"<&>".contains(glyph)));
+    let foreground = &payload[cells..cells + cells * 3];
+    assert!(foreground
+        .chunks(3)
+        .any(|color| color[0] != color[1] || color[1] != color[2]));
+    let background_mask = &payload[cells * 7..cells * 7 + cells.div_ceil(8)];
+    assert!(background_mask.iter().all(|mask| *mask == 0));
+
+    let chunked_html = temp.path().join("chunked.html");
+    let cli = env!("CARGO_BIN_EXE_vid2ascii");
+    run_required(
+        cli,
+        Command::new(cli)
+            .arg(&input)
+            .args([
+                "--width",
+                "640",
+                "--fps",
+                "4",
+                "--quality",
+                "classic",
+                "--output",
+            ])
+            .arg(&chunked_html),
+    );
+    let chunked_text = fs::read_to_string(&chunked_html).unwrap();
+    let (chunked_config, chunks) = html_chunks(&chunked_text);
+    let chunked_cells = chunked_config["cells"].as_u64().unwrap() as usize;
+    let chunked_frames = chunked_config["frames"].as_u64().unwrap() as usize;
+    let chunked_frame_bytes = chunked_cells * 7 + chunked_cells.div_ceil(8);
+    assert!(
+        chunks.len() > 1,
+        "large clips split into bounded payload chunks"
+    );
+    assert_eq!(
+        chunks.iter().map(|chunk| chunk.len()).sum::<usize>(),
+        chunked_frames * chunked_frame_bytes
+    );
+    assert!(chunks.iter().all(|chunk| chunk.len() <= 2 * 1024 * 1024));
+
+    let two_color_html = temp.path().join("two-color.html");
+    let cli = env!("CARGO_BIN_EXE_vid2ascii");
+    run_required(
+        cli,
+        Command::new(cli)
+            .arg(&input)
+            .args([
+                "--width",
+                "32",
+                "--fps",
+                "4",
+                "--color-fit",
+                "two-color",
+                "--output",
+            ])
+            .arg(&two_color_html),
+    );
+    let two_color_text = fs::read_to_string(&two_color_html).unwrap();
+    let (two_color_config, two_color_payload) = html_payloads(&two_color_text);
+    let two_color_cells = two_color_config["cells"].as_u64().unwrap() as usize;
+    let two_color_mask_start = two_color_cells * 7;
+    let two_color_mask = &two_color_payload
+        [two_color_mask_start..two_color_mask_start + two_color_cells.div_ceil(8)];
+    assert!(two_color_mask.iter().any(|mask| *mask != 0));
 
     let braille_html = temp.path().join("braille.html");
     let cli = env!("CARGO_BIN_EXE_vid2ascii");
@@ -195,9 +330,13 @@ fn cli_exports_deterministic_video_to_html_mp4_and_animated_gif() {
             .arg(&braille_html),
     );
     let braille_text = fs::read_to_string(&braille_html).expect("Braille HTML should be readable");
-    assert!(braille_text
-        .chars()
-        .any(|character| ('\u{2800}'..='\u{28ff}').contains(&character)));
+    assert!(braille_text.contains("data-braille=\"true\""));
+    let (braille_config, braille_payload) = html_payloads(&braille_text);
+    assert_eq!(braille_config["braille"], true);
+    let braille_cells = braille_config["cells"].as_u64().unwrap() as usize;
+    assert!(braille_payload[..braille_cells]
+        .iter()
+        .any(|glyph| *glyph != 0));
 
     let mp4 = temp.path().join("animation.mp4");
     run_cli(&input, &mp4, None);

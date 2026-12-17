@@ -75,4 +75,9 @@ if ($useStableRustup) {
 }
 if ($LASTEXITCODE -ne 0) { throw "cargo install failed (exit code $LASTEXITCODE)." }
 $installRoot = if ($env:CARGO_INSTALL_ROOT) { $env:CARGO_INSTALL_ROOT } elseif ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
-Write-Host "Installed vid2ascii. Ensure Cargo's install bin directory is on PATH (usually $installRoot\bin)."
+Write-Host 'Installed vid2ascii.'
+Write-Host 'Try: vid2ascii --help'
+Write-Host 'Convert a video: vid2ascii path/to/video.mp4 --output result.html'
+Write-Host 'Rebuild from this checkout: vid2ascii build'
+Write-Host "If the command is not found, run directly: & `"$installRoot\bin\vid2ascii.exe`" --help"
+Write-Host 'If you are outside this checkout, run `vid2ascii build` from the repository directory.'
