@@ -41,11 +41,16 @@ jobs:
       - name: Install FFmpeg on macOS
         if: runner.os == 'macOS'
         run: |
-          if ! command -v ffmpeg >/dev/null 2>&1; then
-            brew install ffmpeg
-          fi
+          brew install ffmpeg-full
+          ffmpeg_full_bin="$(brew --prefix ffmpeg-full)/bin"
+          echo "$ffmpeg_full_bin" >> "$GITHUB_PATH"
+          export PATH="$ffmpeg_full_bin:$PATH"
           ffmpeg -version
           ffprobe -version
+          ffmpeg -hide_banner -filters | grep -Eq '[[:space:]]zscale[[:space:]]'
+          ffmpeg -hide_banner -filters | grep -Eq '[[:space:]]tonemap[[:space:]]'
+          ffmpeg -hide_banner -encoders | grep -Eq '[[:space:]]libx264[[:space:]]'
+          ffmpeg -hide_banner -encoders | grep -Eq '[[:space:]]ffv1[[:space:]]'
 
       - name: Install FFmpeg on Windows
         if: runner.os == 'Windows'
