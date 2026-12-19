@@ -1698,6 +1698,7 @@ fn braille_coverage(mask: u8, x: usize, y: usize) -> u8 {
         .unwrap_or(0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_cell_band(
     band: &mut [u8],
     pixel_width: usize,
@@ -1727,7 +1728,9 @@ fn paint_cell_band(
             let source_left = source + (left - native.x) as usize;
             let offset = (y as usize * pixel_width + x0 + left as usize) * 3;
             for (pixel, &coverage) in band[offset..offset + width * 3]
-                .chunks_exact_mut(3)
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
                 .zip(&native.coverage[source_left..source_left + width])
             {
                 if coverage != 0 {
@@ -1931,6 +1934,7 @@ fn refit_temporal_cell_colors(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cell_samples_equal(
     samples: &[u8],
     cached: &[u8],
@@ -1950,6 +1954,7 @@ fn cell_samples_equal(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mark_exact_reuse_tiles(
     samples: &[u8],
     cached: &[u8],
@@ -2596,6 +2601,7 @@ struct LinearColorFit {
     sample_terms: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reconstruct_fit_pair(
     glyph: u8,
     glyphs: &[Option<GlyphMask>],
@@ -2645,6 +2651,7 @@ fn reconstruct_fit_pair(
     (adjusted_foreground, adjusted_background)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fit_linear_colors(
     coverage: &[f32; 32],
     source: &[[f32; 3]; 32],
@@ -2906,8 +2913,8 @@ mod tests {
         let sample_width = cell_width * factor_x;
         let mut cached = vec![37u8; sample_width * cell_height * factor_y * channels];
         let mut current = cached.clone();
-        let changed_cell = 1 * cell_width + 4;
-        let changed_offset = ((1 * factor_y * sample_width + 4 * factor_x) * channels) + 1;
+        let changed_cell = cell_width + 4;
+        let changed_offset = (factor_y * sample_width + 4 * factor_x) * channels + 1;
         current[changed_offset] = 38;
         let mut flags = vec![false; cell_width * cell_height];
 
@@ -2923,7 +2930,7 @@ mod tests {
             &mut flags,
         );
 
-        assert_eq!(flags[changed_cell], false);
+        assert!(!flags[changed_cell]);
         assert_eq!(
             flags.iter().filter(|&&reused| reused).count(),
             flags.len() - 1
@@ -2971,7 +2978,7 @@ mod tests {
         let tones = || {
             (0..6)
                 .map(|index| ToneCell {
-                    glyph: [b'@', b'#', b'.', b' ', b'+', b'%'][index],
+                    glyph: b"@#. +%"[index],
                     foreground: [40 + index as u8 * 17, 100, 210],
                     background: (index == 1).then_some([12, 30, 50]),
                     braille: index == 4,
@@ -3168,7 +3175,7 @@ mod tests {
             .unwrap();
             for case in 0..40 {
                 let mut samples = vec![0u8; count * 3];
-                for (index, pixel) in samples.chunks_exact_mut(3).enumerate() {
+                for (index, pixel) in samples.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                     for (channel, value) in pixel.iter_mut().enumerate() {
                         if case == 0 {
                             *value = [48, 96, 180][channel];
@@ -3494,7 +3501,7 @@ mod tests {
     fn parallel_cell_row_painting_matches_ordered_reference_exactly() {
         let tones: Vec<_> = (0..24 * 16)
             .map(|index| ToneCell {
-                glyph: [b'@', b'#', b'.', b' '][index % 4],
+                glyph: b"@#. "[index % 4],
                 foreground: [
                     (index as u8).wrapping_mul(13),
                     (index as u8).wrapping_mul(7),

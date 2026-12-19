@@ -87,7 +87,7 @@ fn async_rgb_buffer_count(frame_bytes: usize) -> usize {
     }
     let budget_count = MAX_ASYNC_RGB_BYTES.checked_div(frame_bytes).unwrap_or(0);
     let cpu_count = available_parallelism();
-    budget_count.min(cpu_count.max(2).min(3))
+    budget_count.min(cpu_count.clamp(2, 3))
 }
 
 fn auto_pipeline_enabled(pixel_count: u64, buffer_count: usize, parallelism: usize) -> bool {
@@ -710,9 +710,7 @@ impl AsyncRgbWriter {
             buffer_count,
             move |receiver, recycle_sender| {
                 while let Ok(frame) = receiver.recv() {
-                    if let Err(error) = encoder.write_frame(&frame) {
-                        return Err(error);
-                    }
+                    encoder.write_frame(&frame)?;
                     if recycle_sender.send(frame).is_err() {
                         break;
                     }
@@ -757,9 +755,7 @@ impl AsyncRgbWriter {
         if let Err(error) = sender.send(frame) {
             self.sender.take();
             let worker_result = self.join_worker();
-            if let Err(worker_error) = worker_result {
-                return Err(worker_error);
-            }
+            worker_result?;
             bail!(
                 "RGB writer stopped before accepting a frame: {}",
                 error.0.len()
@@ -1101,6 +1097,7 @@ impl Drop for FfmpegEncoder {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn choose_video_encoder(
     requested: Encoder,
     width: u32,
@@ -1256,6 +1253,7 @@ fn choose_video_encoder(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn probe_video_encoder(
     encoder: VideoEncoder,
     width: u32,

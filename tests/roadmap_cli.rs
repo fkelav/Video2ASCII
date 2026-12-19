@@ -134,7 +134,7 @@ fn decode_base64(encoded: &str) -> Vec<u8> {
         }
     }
     let mut decoded = Vec::new();
-    for block in encoded.trim().as_bytes().chunks_exact(4) {
+    for block in encoded.trim().as_bytes().as_chunks::<4>().0 {
         let a = value(block[0]);
         let b = value(block[1]);
         let c = if block[2] == b'=' { 0 } else { value(block[2]) };
@@ -160,7 +160,7 @@ fn html_payload(path: &Path) -> (Value, Vec<u8>) {
     let payload: Vec<_> = html
         .split("class=\"frame-chunk\">")
         .skip(1)
-        .map(|chunk| {
+        .flat_map(|chunk| {
             decode_base64(
                 chunk
                     .split_once("</script>")
@@ -168,7 +168,6 @@ fn html_payload(path: &Path) -> (Value, Vec<u8>) {
                     .expect("closed frame chunk"),
             )
         })
-        .flatten()
         .collect();
     (config, payload)
 }
@@ -443,7 +442,9 @@ fn saturation_one_matches_default_and_zero_is_neutral() {
     let cells = config["cells"].as_u64().unwrap() as usize;
     for colors in [&zero[cells..cells * 4], &zero[cells * 4..cells * 7]] {
         assert!(colors
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .all(|rgb| rgb[0] == rgb[1] && rgb[1] == rgb[2]));
     }
 }

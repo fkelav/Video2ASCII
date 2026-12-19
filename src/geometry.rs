@@ -36,9 +36,7 @@ pub fn detect_consensus_crop_bounded(
         let timestamps = (0..SAMPLE_COUNT)
             .map(|index| last * index as f64 / (SAMPLE_COUNT - 1) as f64)
             .collect::<Vec<_>>();
-        let window = (duration / SAMPLE_COUNT as f64)
-            .max(0.1)
-            .min(MAX_WINDOW_SECONDS);
+        let window = (duration / SAMPLE_COUNT as f64).clamp(0.1, MAX_WINDOW_SECONDS);
         (timestamps, window)
     } else {
         (vec![0.0], MAX_WINDOW_SECONDS)

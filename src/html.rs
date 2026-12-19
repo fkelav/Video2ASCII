@@ -40,9 +40,7 @@ impl<W: Write + Send + 'static> HtmlChunkWriter<W> {
             .spawn(move || {
                 let mut writer = writer;
                 while let Ok(mut chunk) = receiver.recv() {
-                    if let Err(error) = write_frame_chunk(&mut writer, &chunk) {
-                        return Err(error);
-                    }
+                    write_frame_chunk(&mut writer, &chunk)?;
                     chunk.clear();
                     if buffer_sender.send(chunk).is_err() {
                         break;
@@ -460,70 +458,6 @@ fn encode_base64(bytes: &[u8], output: &mut String) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::HtmlChunkWriter;
-    use std::io::{self, Write};
-    use std::sync::mpsc::{self, Receiver, SyncSender};
-    use std::sync::{Arc, Mutex};
-
-    struct BlockingTestWriter {
-        output: Arc<Mutex<Vec<u8>>>,
-        started: SyncSender<()>,
-        release: Receiver<()>,
-        block_first_write: bool,
-    }
-
-    impl Write for BlockingTestWriter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if self.block_first_write {
-                self.block_first_write = false;
-                self.started.send(()).unwrap();
-                self.release.recv().unwrap();
-            }
-            self.output.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn html_finish_drains_the_last_queued_chunk_before_closing_buffer_pool() {
-        let output = Arc::new(Mutex::new(Vec::new()));
-        let (started_tx, started_rx) = mpsc::sync_channel(0);
-        let (release_tx, release_rx) = mpsc::sync_channel(0);
-        let writer = BlockingTestWriter {
-            output: Arc::clone(&output),
-            started: started_tx,
-            release: release_rx,
-            block_first_write: true,
-        };
-        let mut chunks = HtmlChunkWriter::new(writer, 8).unwrap();
-        let mut first = chunks.take_buffer().unwrap();
-        first.push(1);
-        chunks.submit(first).unwrap();
-        started_rx.recv().unwrap();
-        let mut last = chunks.take_buffer().unwrap();
-        last.push(2);
-        chunks.submit(last).unwrap();
-
-        // The worker is blocked writing the first chunk while the final chunk
-        // is queued. Finish closes input, then unblocks the worker; it must
-        // recycle the first buffer and continue through the queued final chunk.
-        chunks
-            .finish_after_close(|| release_tx.send(()).unwrap())
-            .unwrap();
-        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-        let first = output.find("AQ==").unwrap();
-        let last = output.find("Ag==").unwrap();
-        assert!(first < last);
-        assert_eq!(output.matches("class=\"frame-chunk\"").count(), 2);
-    }
-}
-
 fn write_document_end<W: Write>(
     writer: &mut W,
     width: u16,
@@ -695,4 +629,68 @@ fn write_document_end<W: Write>(
 "###,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HtmlChunkWriter;
+    use std::io::{self, Write};
+    use std::sync::mpsc::{self, Receiver, SyncSender};
+    use std::sync::{Arc, Mutex};
+
+    struct BlockingTestWriter {
+        output: Arc<Mutex<Vec<u8>>>,
+        started: SyncSender<()>,
+        release: Receiver<()>,
+        block_first_write: bool,
+    }
+
+    impl Write for BlockingTestWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.block_first_write {
+                self.block_first_write = false;
+                self.started.send(()).unwrap();
+                self.release.recv().unwrap();
+            }
+            self.output.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn html_finish_drains_the_last_queued_chunk_before_closing_buffer_pool() {
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let (started_tx, started_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::sync_channel(0);
+        let writer = BlockingTestWriter {
+            output: Arc::clone(&output),
+            started: started_tx,
+            release: release_rx,
+            block_first_write: true,
+        };
+        let mut chunks = HtmlChunkWriter::new(writer, 8).unwrap();
+        let mut first = chunks.take_buffer().unwrap();
+        first.push(1);
+        chunks.submit(first).unwrap();
+        started_rx.recv().unwrap();
+        let mut last = chunks.take_buffer().unwrap();
+        last.push(2);
+        chunks.submit(last).unwrap();
+
+        // The worker is blocked writing the first chunk while the final chunk
+        // is queued. Finish closes input, then unblocks the worker; it must
+        // recycle the first buffer and continue through the queued final chunk.
+        chunks
+            .finish_after_close(|| release_tx.send(()).unwrap())
+            .unwrap();
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        let first = output.find("AQ==").unwrap();
+        let last = output.find("Ag==").unwrap();
+        assert!(first < last);
+        assert_eq!(output.matches("class=\"frame-chunk\"").count(), 2);
+    }
 }

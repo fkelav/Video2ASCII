@@ -97,7 +97,7 @@ fn decode_base64(encoded: &str) -> Vec<u8> {
         }
     }
     let mut decoded = Vec::new();
-    for block in encoded.trim().as_bytes().chunks_exact(4) {
+    for block in encoded.trim().as_bytes().as_chunks::<4>().0 {
         let a = value(block[0]);
         let b = value(block[1]);
         let c = if block[2] == b'=' { 0 } else { value(block[2]) };

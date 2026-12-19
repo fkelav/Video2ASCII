@@ -49,6 +49,7 @@ impl FfmpegStopHandle {
 }
 
 impl FfmpegDecoder {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         input: &Path,
         info: &VideoInfo,
