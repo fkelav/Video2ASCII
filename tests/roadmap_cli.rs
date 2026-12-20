@@ -202,13 +202,25 @@ fn frame_timestamps(path: &Path) -> Vec<f64> {
                 "-show_entries",
                 "frame=best_effort_timestamp_time",
                 "-of",
-                "csv=p=0",
+                "json",
             ])
             .arg(path),
     );
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| line.trim().parse::<f64>().ok())
+    let metadata: Value = serde_json::from_slice(&output.stdout).expect("parse ffprobe frame JSON");
+    metadata["frames"]
+        .as_array()
+        .expect("ffprobe JSON frames array")
+        .iter()
+        .enumerate()
+        .map(|(index, frame)| {
+            frame["best_effort_timestamp_time"]
+                .as_str()
+                .unwrap_or_else(|| panic!("frame {index} is missing a numeric timestamp: {frame}"))
+                .parse::<f64>()
+                .unwrap_or_else(|error| {
+                    panic!("frame {index} has an invalid timestamp {frame:?}: {error}")
+                })
+        })
         .collect()
 }
 
